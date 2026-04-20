@@ -1,0 +1,390 @@
+{
+  "name": "RME System Sizing & Pricing Engine",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "rme-system-sizing",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "be7cdbbb-34a3-4b7c-9b2b-3fcb473794f2",
+      "name": "Webhook - Sizing Request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        80,
+        320
+      ],
+      "webhookId": "rme-system-sizing"
+    },
+    {
+      "parameters": {
+        "operation": "list",
+        "base": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "table": "Pipeline"
+      },
+      "id": "7b2e39bf-b166-4b5f-a436-0f4f36144620",
+      "name": "Airtable - Get Lead Data",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        352,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.artemis.solar/v1/property/assess",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer {{ $vars.ARTEMIS_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"address\": \"{{ $json.Address }}\",\n  \"city\": \"{{ $json.City }}\",\n  \"state\": \"{{ $json.State }}\",\n  \"zip\": \"{{ $json['Zip Code'] }}\",\n  \"include_imagery\": true,\n  \"include_shading\": true,\n  \"include_roof_segments\": true\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a5bee2ad-5621-4f2d-b3c7-945f30c25db4",
+      "name": "HTTP - Artemis Property Assessment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        608,
+        320
+      ],
+      "continueOnFail": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// System Sizing Calculation Engine\n// Estimates solar system size based on usage, territory, and property data\n\nconst item = $input.first();\nconst lead = $('Airtable - Get Lead Data').first().json;\nconst artemisData = item.json;\nconst requestData = $('Webhook - Sizing Request').first().json.body || {};\n\n// --- INPUT PARAMETERS ---\nconst territory = lead.Territory || requestData.territory || 'PG&E';\nconst address = lead.Address || requestData.address || '';\nconst estimatedMonthlyBill = parseFloat(requestData.estimated_monthly_bill || lead['Monthly Bill'] || '200');\nconst estimatedMonthlyUsage = parseFloat(requestData.estimated_monthly_usage || lead['Monthly Usage kWh'] || '0');\n\n// --- TERRITORY-SPECIFIC RATE STRUCTURES ---\nconst rateStructures = {\n  'PG&E': {\n    name: 'Pacific Gas & Electric',\n    nem_version: 'NEM 3.0',\n    avg_rate_per_kwh: 0.38,\n    tier1_rate: 0.30,\n    tier2_rate: 0.38,\n    tier3_rate: 0.45,\n    tier4_rate: 0.52,\n    baseline_kwh: 350,\n    export_credit_per_kwh: 0.06,\n    min_bill: 12.00,\n    annual_rate_increase: 0.08,\n    battery_recommended: true,\n    battery_reason: 'NEM 3.0 reduces export credits; battery maximizes self-consumption',\n    tou_peak_hours: '4pm-9pm',\n    tou_peak_premium: 0.12\n  },\n  'SMUD': {\n    name: 'Sacramento Municipal Utility District',\n    nem_version: 'Net Metering',\n    avg_rate_per_kwh: 0.16,\n    tier1_rate: 0.12,\n    tier2_rate: 0.16,\n    tier3_rate: 0.20,\n    baseline_kwh: 700,\n    export_credit_per_kwh: 0.16,\n    min_bill: 16.50,\n    annual_rate_increase: 0.05,\n    battery_recommended: false,\n    battery_reason: 'Full retail net metering makes battery optional',\n    tou_peak_hours: '5pm-8pm (summer)',\n    tou_peak_premium: 0.06\n  }\n};\n\nconst rates = rateStructures[territory] || rateStructures['PG&E'];\n\n// --- CALCULATE MONTHLY USAGE FROM BILL ---\nlet monthlyUsageKwh = estimatedMonthlyUsage;\nif (!monthlyUsageKwh || monthlyUsageKwh === 0) {\n  // Estimate usage from bill amount\n  monthlyUsageKwh = Math.round(estimatedMonthlyBill / rates.avg_rate_per_kwh);\n}\nconst annualUsageKwh = monthlyUsageKwh * 12;\n\n// --- SYSTEM SIZING ---\n// Sacramento average: 5.5 peak sun hours/day\nconst peakSunHours = 5.5;\nconst systemDegradation = 0.005; // 0.5% annual degradation\nconst systemEfficiency = 0.82; // inverter, wiring, soiling losses\nconst dcToAcRatio = 1.2;\n\n// Target offset percentage\nlet targetOffset = 1.0; // 100% for NEM, may adjust\nif (territory === 'PG&E') {\n  // Under NEM 3.0, slight overproduction less valuable\n  targetOffset = 0.95;\n}\n\nconst targetAnnualProduction = annualUsageKwh * targetOffset;\nconst dailyProduction = targetAnnualProduction / 365;\nconst systemSizeKw = dailyProduction / (peakSunHours * systemEfficiency);\nconst systemSizeKwRounded = Math.round(systemSizeKw * 10) / 10;\n\n// Panel count (assuming 400W panels)\nconst panelWattage = 400;\nconst panelCount = Math.ceil((systemSizeKwRounded * 1000) / panelWattage);\n\n// Actual system size based on panel count\nconst actualSystemKw = (panelCount * panelWattage) / 1000;\n\n// --- ARTEMIS ROOF DATA ---\nconst roofData = artemisData?.roof_segments || null;\nconst roofArea = artemisData?.total_roof_area_sqft || null;\nconst shadingFactor = artemisData?.shading_factor || 1.0;\nconst roofCondition = artemisData?.roof_condition || 'Unknown';\n\n// --- PRICING ---\nconst basePricePerWatt = territory === 'PG&E' ? 3.20 : 3.00;\nconst systemWatts = actualSystemKw * 1000;\nconst baseCost = systemWatts * basePricePerWatt;\n\n// Adder detection\nconst adders = [];\nlet adderTotal = 0;\n\n// Transformer check (systems > 10kW often need transformer upgrade)\nif (actualSystemKw > 10) {\n  adders.push({ name: 'Transformer Upgrade', cost: 2500, reason: 'System over 10kW may require transformer', requires_review: true });\n  adderTotal += 2500;\n}\n\n// Main Panel Upgrade (MPU) check\nconst estimatedPanelAge = lead.roof_year ? (new Date().getFullYear() - parseInt(lead.roof_year)) : null;\nif (estimatedPanelAge && estimatedPanelAge > 25) {\n  adders.push({ name: 'Main Panel Upgrade (MPU)', cost: 3500, reason: 'Electrical panel likely needs upgrade (home 25+ years old)', requires_review: true });\n  adderTotal += 3500;\n}\n\n// Roof mount complexity\nif (roofCondition === 'Poor' || roofCondition === 'Fair') {\n  adders.push({ name: 'Roof Repair/Reinforcement', cost: 0, reason: 'Roof may need repair before installation', requires_review: true });\n}\n\n// Battery storage\nlet batteryCost = 0;\nlet batteryIncluded = false;\nif (rates.battery_recommended) {\n  batteryCost = 12000; // Typical battery cost\n  batteryIncluded = true;\n  adders.push({ name: 'Battery Storage (recommended)', cost: batteryCost, reason: rates.battery_reason, requires_review: false });\n  adderTotal += batteryCost;\n}\n\nconst totalCostBeforeIncentives = baseCost + adderTotal;\n\n// --- INCENTIVES ---\nconst federalTaxCredit = 0.30;\nconst federalCreditAmount = Math.round(totalCostBeforeIncentives * federalTaxCredit);\nconst netCostAfterFederal = totalCostBeforeIncentives - federalCreditAmount;\n\n// --- SAVINGS CALCULATION ---\nconst annualProduction = actualSystemKw * peakSunHours * 365 * systemEfficiency * shadingFactor;\nlet annualSavings = 0;\n\nif (territory === 'PG&E') {\n  // Under NEM 3.0: self-consumed energy saves at retail rate, exported at lower rate\n  const selfConsumptionRate = 0.70; // Assume 70% self-consumption with battery\n  const selfConsumedKwh = annualProduction * selfConsumptionRate;\n  const exportedKwh = annualProduction * (1 - selfConsumptionRate);\n  annualSavings = (selfConsumedKwh * rates.avg_rate_per_kwh) + (exportedKwh * rates.export_credit_per_kwh);\n} else {\n  // Full net metering\n  annualSavings = Math.min(annualProduction, annualUsageKwh) * rates.avg_rate_per_kwh;\n}\n\nconst monthlySavings = Math.round(annualSavings / 12);\n\n// Payback period\nconst paybackYears = Math.round((netCostAfterFederal / annualSavings) * 10) / 10;\n\n// 25-year savings (accounting for rate increases and degradation)\nlet totalSavings25yr = 0;\nfor (let year = 1; year <= 25; year++) {\n  const degradedProduction = annualProduction * Math.pow(1 - systemDegradation, year);\n  const inflatedRate = rates.avg_rate_per_kwh * Math.pow(1 + rates.annual_rate_increase, year);\n  totalSavings25yr += degradedProduction * inflatedRate;\n}\nconst roi25yr = Math.round(((totalSavings25yr - netCostAfterFederal) / netCostAfterFederal) * 100);\n\n// --- FLAGS FOR MANUAL REVIEW ---\nconst needsManualReview = adders.some(a => a.requires_review);\nconst reviewReasons = adders.filter(a => a.requires_review).map(a => a.reason);\n\nreturn [{\n  json: {\n    // Lead reference\n    lead_record_id: lead.id || lead.record_id,\n    lead_email: lead.Email,\n    lead_name: `${lead['First Name']} ${lead['Last Name']}`,\n    address: lead.Address,\n    city: lead.City,\n    state: lead.State,\n    zip_code: lead['Zip Code'],\n    \n    // Territory & Utility\n    territory: territory,\n    utility_name: rates.name,\n    nem_version: rates.nem_version,\n    avg_rate_per_kwh: rates.avg_rate_per_kwh,\n    \n    // Usage\n    estimated_monthly_bill: estimatedMonthlyBill,\n    estimated_monthly_usage_kwh: monthlyUsageKwh,\n    estimated_annual_usage_kwh: annualUsageKwh,\n    \n    // System Sizing\n    recommended_system_size_kw: actualSystemKw,\n    panel_count: panelCount,\n    panel_wattage: panelWattage,\n    target_offset_pct: Math.round(targetOffset * 100),\n    estimated_annual_production_kwh: Math.round(annualProduction),\n    peak_sun_hours: peakSunHours,\n    \n    // Roof Data (from Artemis)\n    roof_area_sqft: roofArea,\n    shading_factor: shadingFactor,\n    roof_condition: roofCondition,\n    roof_segments: roofData ? JSON.stringify(roofData) : 'Artemis data unavailable',\n    \n    // Pricing\n    base_price_per_watt: basePricePerWatt,\n    base_system_cost: Math.round(baseCost),\n    adders: JSON.stringify(adders),\n    adder_total: adderTotal,\n    battery_included: batteryIncluded,\n    battery_cost: batteryCost,\n    total_cost_before_incentives: Math.round(totalCostBeforeIncentives),\n    federal_tax_credit_pct: federalTaxCredit * 100,\n    federal_tax_credit_amount: federalCreditAmount,\n    net_cost_after_federal: Math.round(netCostAfterFederal),\n    \n    // Savings\n    estimated_monthly_savings: monthlySavings,\n    estimated_annual_savings: Math.round(annualSavings),\n    payback_period_years: paybackYears,\n    total_25yr_savings: Math.round(totalSavings25yr),\n    roi_25yr_pct: roi25yr,\n    \n    // Review flags\n    needs_manual_review: needsManualReview,\n    review_reasons: reviewReasons.length > 0 ? reviewReasons.join('; ') : 'None',\n    \n    // Metadata\n    calculated_at: new Date().toISOString(),\n    artemis_data_available: !!artemisData?.roof_segments\n  }\n}];"
+      },
+      "id": "ccc02b45-d871-4e1b-85a6-d38cd139e4ee",
+      "name": "Code - Sizing & Pricing Calculation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "base": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "table": "Pipeline",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "System Size kW": "={{ $json.recommended_system_size_kw }}",
+            "Panel Count": "={{ $json.panel_count }}",
+            "Estimated Annual Production": "={{ $json.estimated_annual_production_kwh }}",
+            "Base System Cost": "={{ $json.base_system_cost }}",
+            "Adders": "={{ $json.adders }}",
+            "Total Cost Before Incentives": "={{ $json.total_cost_before_incentives }}",
+            "Federal Tax Credit": "={{ $json.federal_tax_credit_amount }}",
+            "Net Cost": "={{ $json.net_cost_after_federal }}",
+            "Monthly Savings": "={{ $json.estimated_monthly_savings }}",
+            "Annual Savings": "={{ $json.estimated_annual_savings }}",
+            "Payback Years": "={{ $json.payback_period_years }}",
+            "25yr Savings": "={{ $json.total_25yr_savings }}",
+            "Battery Included": "={{ $json.battery_included }}",
+            "Needs Manual Review": "={{ $json.needs_manual_review }}",
+            "Review Reasons": "={{ $json.review_reasons }}",
+            "Sizing Calculated At": "={{ $json.calculated_at }}",
+            "Pipeline Status": "={{ $json.needs_manual_review ? 'Sizing - Review Needed' : 'Sizing Complete' }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "6e40911e-ee55-4797-a000-613d7c58ecb4",
+      "name": "Airtable - Write Sizing Output",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        1168,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "needs-review",
+              "leftValue": "={{ $json.needs_manual_review }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c63b3101-c574-4ffe-aff9-133ce4eeb07d",
+      "name": "IF - Needs Manual Review",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1424,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "subject": "=RME Solar - Sizing Review Needed: {{ $json.lead_name }}",
+        "options": {}
+      },
+      "id": "a217b031-9c45-4596-8757-ac30130dc5a9",
+      "name": "Email - Sizing Review Needed",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1680,
+        224
+      ],
+      "webhookId": "<REDACTED_WEBHOOK_ID>"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "sizing-status",
+              "name": "status",
+              "value": "success",
+              "type": "string"
+            },
+            {
+              "id": "sizing-system",
+              "name": "system_size_kw",
+              "value": "={{ $('Code - Sizing & Pricing Calculation').first().json.recommended_system_size_kw }}",
+              "type": "number"
+            },
+            {
+              "id": "sizing-cost",
+              "name": "net_cost",
+              "value": "={{ $('Code - Sizing & Pricing Calculation').first().json.net_cost_after_federal }}",
+              "type": "number"
+            },
+            {
+              "id": "sizing-savings",
+              "name": "monthly_savings",
+              "value": "={{ $('Code - Sizing & Pricing Calculation').first().json.estimated_monthly_savings }}",
+              "type": "number"
+            },
+            {
+              "id": "sizing-payback",
+              "name": "payback_years",
+              "value": "={{ $('Code - Sizing & Pricing Calculation').first().json.payback_period_years }}",
+              "type": "number"
+            },
+            {
+              "id": "sizing-review",
+              "name": "needs_review",
+              "value": "={{ $('Code - Sizing & Pricing Calculation').first().json.needs_manual_review }}",
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "e72702b6-c92d-4d0b-b1f8-5da1bafc7061",
+      "name": "Set - Sizing Response",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1680,
+        448
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## RME System Sizing & Pricing Engine\n\n**Input:** Address, utility territory, estimated usage/bill, roof info\n**Output:** System size, cost breakdown, savings projections, payback period\n\n**Process:**\n1. Load lead data from Airtable\n2. Call Artemis API for property/roof assessment\n3. Calculate system size based on usage and territory\n4. Apply territory-specific pricing and rate structures\n5. Detect adders (transformer, MPU, roof repair)\n6. Calculate incentives, savings, and payback\n7. Write results to Airtable deal record",
+        "height": 360,
+        "width": 500,
+        "color": 4
+      },
+      "id": "84e4f5bb-3b83-41aa-b33f-f2aa48693ab4",
+      "name": "Sticky Note - Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Territory-Specific Pricing\n\n**PG&E:**\n- Avg rate: $0.38/kWh (tiered up to $0.52)\n- NEM 3.0: Export credit only ~$0.06/kWh\n- Battery RECOMMENDED (maximize self-consumption)\n- Base: $3.20/watt\n- Payback: 5-7 years\n\n**SMUD:**\n- Avg rate: $0.16/kWh (tiered up to $0.20)\n- Full retail net metering\n- Battery optional\n- Base: $3.00/watt\n- Payback: 6-8 years",
+        "height": 360,
+        "width": 420,
+        "color": 6
+      },
+      "id": "ffdb85de-39ef-462e-bc56-248d804b31fe",
+      "name": "Sticky Note - Territory Pricing",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        544,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Adder Detection\n\nAutomatically flags additional costs:\n- **Transformer Upgrade** ($2,500): Systems > 10kW\n- **MPU - Main Panel Upgrade** ($3,500): Homes 25+ years old\n- **Roof Repair**: Poor/fair roof condition from Artemis\n- **Battery Storage** ($12,000): Recommended for PG&E NEM 3.0\n\nAny adder flagged as `requires_review` triggers email to Eric.",
+        "height": 300,
+        "width": 420,
+        "color": 3
+      },
+      "id": "c1ce1473-6bfd-4406-b719-6fcb368e0b00",
+      "name": "Sticky Note - Adders",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1008,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Artemis API Integration\n\nPlaceholder for Artemis solar assessment API:\n- Property imagery and roof analysis\n- Shading analysis\n- Roof segment identification\n- Usable roof area calculation\n\nFails gracefully if unavailable - sizing proceeds with defaults.",
+        "height": 240,
+        "width": 380,
+        "color": 2
+      },
+      "id": "64f35edf-d65d-43b3-aa29-631bbcf3097e",
+      "name": "Sticky Note - Artemis",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        544,
+        480
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook - Sizing Request": {
+      "main": [
+        [
+          {
+            "node": "Airtable - Get Lead Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Airtable - Get Lead Data": {
+      "main": [
+        [
+          {
+            "node": "HTTP - Artemis Property Assessment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP - Artemis Property Assessment": {
+      "main": [
+        [
+          {
+            "node": "Code - Sizing & Pricing Calculation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Sizing & Pricing Calculation": {
+      "main": [
+        [
+          {
+            "node": "Airtable - Write Sizing Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Airtable - Write Sizing Output": {
+      "main": [
+        [
+          {
+            "node": "IF - Needs Manual Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF - Needs Manual Review": {
+      "main": [
+        [
+          {
+            "node": "Email - Sizing Review Needed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set - Sizing Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email - Sizing Review Needed": {
+      "main": [
+        [
+          {
+            "node": "Set - Sizing Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "staticData": null,
+  "pinData": {},
+  "triggerCount": 0,
+  "meta": null
+}
